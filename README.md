@@ -1,8 +1,8 @@
 # LLM-RPC
 
-LLM-RPC 是一个 C++14 CPU 推理与 RPC 学习项目，支持 **Qwen2.5-0.5B-Instruct 中文单轮问答**。Prefill 和 Decode 由两个独立进程执行，协调器通过 TCP RPC 传递请求内 KV 快照。Decode 恢复缓存后继续生成，无需重算 prompt。
+LLM-RPC 是一个 C++14 CPU 推理与 RPC 学习项目，支持 **Qwen3-0.6B 中文单轮问答**，兼容 Qwen2.5-0.5B-Instruct。Prefill 和 Decode 由两个独立进程执行，协调器通过 TCP RPC 传递请求内 KV 快照。Decode 恢复缓存后继续生成，无需重算 prompt。
 
-## 验证摘要
+## 验证摘要（历史 Qwen2.5 基准）
 
 | 维度 | 结论 | 证据 |
 | --- | --- | --- |
@@ -37,7 +37,7 @@ flowchart LR
 
 环境为 Linux 或 WSL Ubuntu。构建需 C++14 编译器、CMake、Protobuf 开发库及 `protoc`、Muduo、ZooKeeper 多线程客户端库、glog 和 ICU 开发库（Ubuntu 包名 `libicu-dev`）。运行分离推理还需可连接的 ZooKeeper 服务。
 
-在 `~/ModelWeights/Qwen2.5-0.5B-Instruct/` 放置 `model.safetensors`、`tokenizer.json` 和 `tokenizer_config.json`，建议三个文件使用同一官方版本。 [Qwen 官方模型文件](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/tree/7ae557604adf67be50417f59c2c2f167def9a775)
+在 `~/ModelWeights/Qwen3-0.6B/` 放置 `model.safetensors`、`config.json`、`tokenizer.json` 和 `tokenizer_config.json`，四个文件应使用同一官方版本。 [Qwen 官方模型文件](https://huggingface.co/Qwen/Qwen3-0.6B/tree/main)
 
 在项目根目录构建并创建 worker 配置：
 
@@ -55,22 +55,37 @@ sed 's/^rpcserverport=.*/rpcserverport=8102/' bin/test.conf > bin/decode.conf
 ```bash
 # 终端 1
 ./bin/llm_rpc_inference_worker prefill \
-  "$HOME/ModelWeights/Qwen2.5-0.5B-Instruct/model.safetensors" -i bin/prefill.conf
+  "$HOME/ModelWeights/Qwen3-0.6B/model.safetensors" -i bin/prefill.conf
 
 # 终端 2
 ./bin/llm_rpc_inference_worker decode \
-  "$HOME/ModelWeights/Qwen2.5-0.5B-Instruct/model.safetensors" -i bin/decode.conf
+  "$HOME/ModelWeights/Qwen3-0.6B/model.safetensors" -i bin/decode.conf
 ```
 
 两个 worker 都输出 `RpcProvider start service` 后，在第三个终端发起问答：
 
 ```bash
 ./bin/llm_rpc_inference_client -i bin/test.conf --chat \
-  "$HOME/ModelWeights/Qwen2.5-0.5B-Instruct" \
+  "$HOME/ModelWeights/Qwen3-0.6B" \
   '1加1等于几？只回答数字。' 4 60000 42
 ```
 
-实测输出为 `2`。最后三个参数依次为最大输出 token 数、RPC 超时毫秒数和请求 ID。使用 `Release` 构建可以缩短 CPU 前向耗时。
+最后三个参数依次为最大输出 token 数、RPC 超时毫秒数和请求 ID。使用 `Release` 构建可以缩短 CPU 前向耗时。
+
+Qwen3 使用单轮、无工具、`enable_thinking=false` 的官方模板，不自动添加旧版 system 提示词。上下文上限仍为 256 token；这不代表模型官方上下文长度。加载器支持官方单文件 BF16 safetensors，将权重转换为 FP32 后计算，不支持量化权重。
+
+Qwen3-0.6B 的隐藏维度为 1024、28 层、16 个 Q 头、8 个 KV 头、独立 head_dim=128；Q 投影宽度为 2048，逐头 Q/K RMSNorm 位于 RoPE 之前，QKV 无 bias。FP32 KV 每 token 为 224 KiB，64 token 为 14 MiB（不含快照头）；P/D 两侧需使用同一模型文件。旧模型快照不能交给新模型恢复。RPC 帧上限已从 8 MiB 调整为 64 MiB，以容纳 256 token 的 56 MiB KV；请一起重新编译并重启协调器和两个 worker。
+
+迁移后的验证命令：
+
+```bash
+# Python 仅用于开发校验；Qwen3 需要 transformers>=4.51.0，以及 torch、numpy
+python3 scripts/ref_check.py --model "$HOME/ModelWeights/Qwen3-0.6B" --root .
+./bin/llm_rpc_prefill_check "$HOME/ModelWeights/Qwen3-0.6B/model.safetensors" 9
+scripts/bench.sh "$HOME/ModelWeights/Qwen3-0.6B/model.safetensors"
+```
+
+上表及 `docs/` 中的实测数字来自 Qwen2.5，不代表 Qwen3 的正确性或性能；Qwen3 的完整权重与 RPC 基准需在具备模型和运行依赖的环境重新执行。
 
 ## 项目结构
 

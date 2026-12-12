@@ -22,7 +22,7 @@
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-MODEL="${1:-$HOME/ModelWeights/Qwen2.5-0.5B-Instruct/model.safetensors}"
+MODEL="${1:-$HOME/ModelWeights/Qwen3-0.6B/model.safetensors}"
 PROMPT_TOKENS="${PROMPT_TOKENS:-64}"
 GEN_TOKENS="${GEN_TOKENS:-64}"
 REPS="${REPS:-3}"

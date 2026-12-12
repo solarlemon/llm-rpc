@@ -5,7 +5,7 @@
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-MODEL="${1:-$HOME/ModelWeights/Qwen2.5-0.5B-Instruct/model.safetensors}"
+MODEL="${1:-$HOME/ModelWeights/Qwen3-0.6B/model.safetensors}"
 TOKDIR="$(dirname "$MODEL")"
 WORK=/tmp/llm_cancel_demo
 LOG="$WORK/logs"
