@@ -48,9 +48,24 @@ namespace llm_rpc
                 }
                 return result;
             };
-            if (weights.tensors.count("lm_head.weight"))
-                throw std::runtime_error("expected official tied-embedding Qwen checkpoint");
             embedding_ = tensor("model.embed_tokens.weight", {151936, dim});
+            // Some exports preserve both copies of a tied output embedding.
+            // Accept them only when they are byte-identical, without retaining
+            // another FP32 vocabulary matrix in memory.
+            if (weights.tensors.count("lm_head.weight"))
+            {
+                safetensors::tensor_t head{}, embedding{};
+                weights.tensors.at("lm_head.weight", &head);
+                weights.tensors.at("model.embed_tokens.weight", &embedding);
+                const auto bytes = embedding_.size() * 2;
+                if (head.shape != embedding.shape || head.dtype != safetensors::kBFLOAT16 ||
+                    head.data_offsets[1] < head.data_offsets[0] ||
+                    head.data_offsets[1] > weights.databuffer_size ||
+                    head.data_offsets[1] - head.data_offsets[0] != bytes ||
+                    std::memcmp(weights.databuffer_addr + head.data_offsets[0],
+                                weights.databuffer_addr + embedding.data_offsets[0], bytes) != 0)
+                    throw std::runtime_error("lm_head must match the tied Qwen embedding");
+            }
             final_norm_ = tensor("model.norm.weight", {dim});
             layers_.resize(config_.layers);
             for (std::size_t i = 0; i < layers_.size(); ++i)
