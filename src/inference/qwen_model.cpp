@@ -16,10 +16,14 @@ namespace llm_rpc
                 !safetensors::validate_data_offsets(weights, error))
                 throw std::runtime_error("invalid Qwen safetensors: " + error);
 
-            // Fixed profile for the official Qwen2.5-0.5B-Instruct checkpoint.
-            config_ = {896, 4864, 24, 14, 2, 151936, 256};
+            // Supported official BF16 profiles; every tensor shape is checked below.
+            const bool qwen3 = weights.tensors.count("model.layers.0.self_attn.q_norm.weight") != 0;
+            config_ = qwen3 ? Config{1024, 3072, 28, 16, 8, 151936, 256, 128}
+                            : Config{896, 4864, 24, 14, 2, 151936, 256, 64};
             qwen_ = true;
-            constexpr std::size_t dim = 896, hidden = 4864, kv = 128;
+            const std::size_t dim = config_.dim, hidden = config_.hidden_dim,
+                              head = head_width(), query = head * config_.heads,
+                              kv = head * config_.kv_heads;
             auto tensor = [&](const std::string &name, std::vector<std::size_t> shape)
             {
                 safetensors::tensor_t info{};
@@ -55,20 +59,29 @@ namespace llm_rpc
                 const auto base = "model.layers." + std::to_string(i) + ".";
                 layer.attention_norm = tensor(base + "input_layernorm.weight", {dim});
                 layer.ffn_norm = tensor(base + "post_attention_layernorm.weight", {dim});
-                layer.q = tensor(base + "self_attn.q_proj.weight", {dim, dim});
+                layer.q = tensor(base + "self_attn.q_proj.weight", {query, dim});
                 layer.k = tensor(base + "self_attn.k_proj.weight", {kv, dim});
                 layer.v = tensor(base + "self_attn.v_proj.weight", {kv, dim});
-                layer.q_bias = tensor(base + "self_attn.q_proj.bias", {dim});
-                layer.k_bias = tensor(base + "self_attn.k_proj.bias", {kv});
-                layer.v_bias = tensor(base + "self_attn.v_proj.bias", {kv});
-                layer.projection = tensor(base + "self_attn.o_proj.weight", {dim, dim});
+                if (qwen3)
+                {
+                    layer.q_norm = tensor(base + "self_attn.q_norm.weight", {head});
+                    layer.k_norm = tensor(base + "self_attn.k_norm.weight", {head});
+                }
+                else
+                {
+                    layer.q_bias = tensor(base + "self_attn.q_proj.bias", {query});
+                    layer.k_bias = tensor(base + "self_attn.k_proj.bias", {kv});
+                    layer.v_bias = tensor(base + "self_attn.v_proj.bias", {kv});
+                }
+                layer.projection = tensor(base + "self_attn.o_proj.weight", {dim, query});
                 layer.gate = tensor(base + "mlp.gate_proj.weight", {hidden, dim});
                 layer.down = tensor(base + "mlp.down_proj.weight", {dim, hidden});
                 layer.up = tensor(base + "mlp.up_proj.weight", {hidden, dim});
             }
             // Include a profile tag so different forward/KV semantics cannot share a snapshot.
             fingerprint_ = 14695981039346656037ULL;
-            for (const char byte : std::string("qwen2.5-0.5b-fp32-kv256-v1"))
+            for (const char byte : std::string(qwen3 ? "qwen3-0.6b-fp32-kv256-v1"
+                                                   : "qwen2.5-0.5b-fp32-kv256-v1"))
                 fingerprint_ = (fingerprint_ ^ static_cast<unsigned char>(byte)) * 1099511628211ULL;
             for (std::size_t i = 0; i < weights.mmap_size; ++i)
                 fingerprint_ = (fingerprint_ ^ weights.mmap_addr[i]) * 1099511628211ULL;

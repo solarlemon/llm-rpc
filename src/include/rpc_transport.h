@@ -7,9 +7,11 @@
 namespace llm_rpc
 {
     // 核心安全限制：
-    // 最大帧大小（8MB）。大模型推理的 KV Cache 快照可能很大，但也不能无限制，
+    // 最大帧大小（64 MiB）。大模型推理的 KV Cache 快照可能很大，但也不能无限制，
     // 防止恶意超大包打爆内存（OOM）。
-    constexpr std::uint32_t rpc_max_frame = 8 * 1024 * 1024;
+    // Qwen3-0.6B: 256 tokens × 28 layers × 8 KV heads × 128 × K/V × FP32
+    // = 56 MiB, plus snapshot/protobuf overhead.
+    constexpr std::uint32_t rpc_max_frame = 64 * 1024 * 1024;
 
     // 最大协议头大小（4KB）。RpcHeader 只包含 service_name 和 method_name，4KB 绝对够用。
     constexpr std::uint32_t rpc_max_header = 4096;

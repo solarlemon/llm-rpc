@@ -130,7 +130,7 @@ namespace
                           const auto prefill_end = Clock::now();
 
                           // 5. 序列化快照（限制最大包长 rpc_max_frame - 4096）
-                          // 6MB 的编码是纯 CPU 工作，客户端断开后没必要白做
+                          // KV 编码是纯 CPU 工作，客户端断开后没必要白做
                           if (cancelled())
                               throw std::runtime_error("mini_cancelled");
                           reply->set_snapshot(KVSnapshot::encode(

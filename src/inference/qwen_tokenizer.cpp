@@ -17,7 +17,7 @@ namespace llm_rpc
         using Json = nlohmann::json;        // 依赖 nlohmann/json 库解析 tokenizer.json
         constexpr int start_token = 151644; // <|im_start|> 的 ID
         constexpr int end_token = 151645;   // <|im_end|> 的 ID
-        constexpr int vocab_size = 151936;  // Qwen2.5-0.5B 的总词表大小
+        constexpr int vocab_size = 151936;  // 两个受支持的 Qwen profile 的词表大小
         constexpr char system_prompt[] = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
 
         // 读 JSON 文件
@@ -46,6 +46,7 @@ namespace llm_rpc
         };
 
         // 核心成员：
+        bool qwen3 = false;
         std::array<int, 256> bytes{};                              // 256个基础字节 到 Token ID 的映射
         std::vector<std::string> decoded{vocab_size};              // Token ID 到 字符串(UTF-8) 的逆向映射
         std::vector<bool> regular = std::vector<bool>(vocab_size); // 标记该 ID 是否是常规词
@@ -132,8 +133,12 @@ namespace llm_rpc
         // 1. 严格的格式校验（防止加载了错误的模型）
         const auto config = load_json(directory + "/tokenizer_config.json");
         const auto format = config.at("chat_template").get<std::string>();
-        // 确保 Chat Template 里有 Qwen 特有的 system_prompt 和 <|im_start|>assistant
-        if (format.find(system_prompt) == std::string::npos || format.find("<|im_start|>assistant") == std::string::npos)
+        // Qwen3 has no default system message. We implement its single-turn,
+        // tools-free template with enable_thinking=false.
+        const bool qwen3 = format.find("enable_thinking") != std::string::npos &&
+                           format.find("<think>") != std::string::npos;
+        if ((!qwen3 && format.find(system_prompt) == std::string::npos) ||
+            format.find("<|im_start|>assistant") == std::string::npos)
             throw std::runtime_error("unsupported Qwen chat template");
 
         const auto json = load_json(directory + "/tokenizer.json");
@@ -149,16 +154,20 @@ namespace llm_rpc
             split.at(1).at("add_prefix_space") != false)
             throw std::runtime_error("unsupported Qwen tokenizer format");
 
-        bool has_start = false, has_end = false;
+        bool has_start = false, has_end = false, has_think = false, has_end_think = false;
         for (const auto &token : json.at("added_tokens"))
         {
+            has_think |= token.at("id") == 151667 && token.at("content") == "<think>";
+            has_end_think |= token.at("id") == 151668 && token.at("content") == "</think>";
             has_start |= token.at("id") == start_token && token.at("content") == "<|im_start|>";
             has_end |= token.at("id") == end_token && token.at("content") == "<|im_end|>";
         }
-        if (!has_start || !has_end || vocab.size() != 151643)
+        if (!has_start || !has_end || vocab.size() != 151643 ||
+            (qwen3 && (!has_think || !has_end_think)))
             throw std::runtime_error("unsupported Qwen vocabulary");
 
         auto data = std::make_shared<Data>();
+        data->qwen3 = qwen3;
         UErrorCode status = U_ZERO_ERROR;
 
         // 2. 编译正则表达式（用于将输入文本切分成基础的词块）
@@ -218,15 +227,26 @@ namespace llm_rpc
             throw std::invalid_argument("question must contain 1 to 4096 UTF-8 bytes");
 
         std::vector<std::int32_t> tokens{start_token}; // <|im_start|>
-        data_->encode(std::string("system\n") + system_prompt, tokens);
-        tokens.push_back(end_token); // <|im_end|>
-        data_->encode("\n", tokens);
-        tokens.push_back(start_token); // <|im_start|>
+        if (!data_->qwen3)
+        {
+            data_->encode(std::string("system\n") + system_prompt, tokens);
+            tokens.push_back(end_token); // <|im_end|>
+            data_->encode("\n", tokens);
+            tokens.push_back(start_token); // <|im_start|>
+        }
         data_->encode("user\n" + question, tokens);
         tokens.push_back(end_token); // <|im_end|>
         data_->encode("\n", tokens);
         tokens.push_back(start_token); // <|im_start|>
         data_->encode("assistant\n", tokens);
+        if (data_->qwen3)
+        {
+            // These added tokens must not be encoded as ordinary BPE text.
+            tokens.push_back(151667); // <think>
+            data_->encode("\n\n", tokens);
+            tokens.push_back(151668); // </think>
+            data_->encode("\n\n", tokens);
+        }
         return tokens;
     }
 

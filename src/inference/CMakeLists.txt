@@ -27,3 +27,9 @@ target_sources(llm_rpc_inference_client PRIVATE qwen_tokenizer.cpp)
 target_include_directories(llm_rpc_inference_client SYSTEM PRIVATE
     ${ICU_INCLUDE_DIRS} ${PROJECT_SOURCE_DIR}/third_party/nlohmann)
 target_link_libraries(llm_rpc_inference_client PRIVATE ${ICU_LIBRARIES})
+
+# Compare scalar Decode against chunked Prefill, including every KV element.
+add_executable(llm_rpc_prefill_check prefill_batch_check.cpp)
+target_link_libraries(llm_rpc_prefill_check PRIVATE llm_rpc_inference)
+set_target_properties(llm_rpc_prefill_check PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/bin)

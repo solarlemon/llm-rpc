@@ -236,13 +236,13 @@ namespace llm_rpc
         }
 
         // ---------- 由 Config 推导缓存形状 ----------
-        // 把 Config 映射成 KVShape。head_dim = dim / heads
+        // 使用独立 head_dim，兼容 legacy dim/heads。
         KVShape Model::cache_shape() const noexcept
         {
             return {static_cast<std::size_t>(config_.layers),
                     static_cast<std::size_t>(config_.capacity),
                     static_cast<std::size_t>(config_.kv_heads),
-                    static_cast<std::size_t>(config_.dim / config_.heads)};
+                    static_cast<std::size_t>(head_width())};
         }
 
         // ---------- 缓存形状校验：capacity 允许更小，其余必须精确匹配 ----------
@@ -266,7 +266,8 @@ namespace llm_rpc
                 throw std::out_of_range("mini context exhausted");
 
             // 维度推导
-            const int d = config_.dim, head_dim = d / config_.heads;
+            const int d = config_.dim, head_dim = head_width();
+            const int query_dim = head_dim * config_.heads;
             const int kv_dim = head_dim * config_.kv_heads,
                       sharing = config_.heads / config_.kv_heads;
 
@@ -284,15 +285,20 @@ namespace llm_rpc
 
                     // ---- attention 子层 ----
                     auto normalized = norm(x, weights.attention_norm, epsilon);
-                    // QKV 投影：q = W_q · normalized（d 维）、k/v = W_k/W_v · normalized（kv_dim 维）
-                    auto q = matvec(weights.q, normalized, d);      // d 维
+                    // Q 投影宽度独立于隐藏维度；Qwen3-0.6B 为 2048 → 1024。
+                    auto q = matvec(weights.q, normalized, query_dim);
                     auto k = matvec(weights.k, normalized, kv_dim); // kv_dim 维
                     auto v = matvec(weights.v, normalized, kv_dim);
-                    if (qwen_)
+                    if (!weights.q_bias.empty())
                     {
                         residual(q, weights.q_bias);
                         residual(k, weights.k_bias);
                         residual(v, weights.v_bias);
+                    }
+                    if (!weights.q_norm.empty())
+                    {
+                        q = norm_block(q, weights.q_norm, epsilon);
+                        k = norm_block(k, weights.k_norm, epsilon);
                     }
                     rope(q, position, head_dim, qwen_);
                     rope(k, position, head_dim, qwen_); // v 不做 RoPE
@@ -301,7 +307,7 @@ namespace llm_rpc
                     cache.write_layer(layer, k, v);
 
                     // 多头 attention（含当前 token，因为已写入）
-                    std::vector<float> attention(d, 0);
+                    std::vector<float> attention(query_dim, 0);
                     for (int head = 0; head < config_.heads; ++head)
                     {
                         const int kv_head = head / sharing; // GQA 映射
@@ -374,7 +380,8 @@ namespace llm_rpc
                     throw std::out_of_range("mini token out of range");
 
             const auto dim = static_cast<std::size_t>(config_.dim);
-            const auto head_dim = config_.dim / config_.heads;
+            const auto head_dim = head_width();
+            const auto query_dim = static_cast<std::size_t>(head_dim * config_.heads);
             const auto kv_dim = static_cast<std::size_t>(head_dim * config_.kv_heads);
             const auto sharing = config_.heads / config_.kv_heads;
             const float epsilon = qwen_ ? 1e-6f : 1e-5f;
@@ -399,19 +406,25 @@ namespace llm_rpc
                         const auto &weights = layers_[layer];
                         auto normalized = norm_block(x, weights.attention_norm, epsilon);
                         auto q = matmul_block(weights.q, normalized, count, dim,
-                                              config_.dim, cancel);
+                                              static_cast<int>(query_dim), cancel);
                         auto k = matmul_block(weights.k, normalized, count, dim,
                                               static_cast<int>(kv_dim), cancel);
                         auto v = matmul_block(weights.v, normalized, count, dim,
                                               static_cast<int>(kv_dim), cancel);
 
+                        // Each contiguous head (also across tokens) gets its own RMSNorm.
+                        if (!weights.q_norm.empty())
+                        {
+                            q = norm_block(q, weights.q_norm, epsilon);
+                            k = norm_block(k, weights.k_norm, epsilon);
+                        }
                         for (std::size_t token = 0; token < count; ++token)
                         {
-                            const auto q_offset = token * dim;
+                            const auto q_offset = token * query_dim;
                             const auto kv_offset = token * kv_dim;
-                            if (qwen_)
+                            if (!weights.q_bias.empty())
                             {
-                                for (std::size_t i = 0; i < dim; ++i)
+                                for (std::size_t i = 0; i < query_dim; ++i)
                                     q[q_offset + i] += weights.q_bias[i];
                                 for (std::size_t i = 0; i < kv_dim; ++i)
                                 {
@@ -419,10 +432,10 @@ namespace llm_rpc
                                     v[kv_offset + i] += weights.v_bias[i];
                                 }
                             }
-                            // 把第 token 个词的 q 单独切出来 (dim 维)
+                            // 取出当前 token 的投影。
                             std::vector<float> q_token(q.begin() + q_offset,
-                                                       q.begin() + q_offset + dim);
-                            // 把第 token 个词的 q 单独切出来 (dim 维)
+                                                       q.begin() + q_offset + query_dim);
+                            // 取出当前 token 的投影。
                             std::vector<float> k_token(k.begin() + kv_offset,
                                                        k.begin() + kv_offset + kv_dim);
                             rope(q_token, base + token, head_dim, qwen_);
@@ -431,7 +444,7 @@ namespace llm_rpc
                             std::copy(k_token.begin(), k_token.end(), k.begin() + kv_offset);
                         }
 
-                        std::vector<float> attention(count * dim, 0.0f);
+                        std::vector<float> attention(count * query_dim, 0.0f);
                         for (std::size_t token = 0; token < count; ++token)
                         {
                             check_cancel(cancel);
@@ -450,7 +463,7 @@ namespace llm_rpc
                                         const float key = past < base
                                                               ? cache.key(layer, past, kv_head, i)
                                                               : k[(past - base) * kv_dim + kv_head * head_dim + i];
-                                        dot += q[token * dim + head * head_dim + i] * key;
+                                        dot += q[token * query_dim + head * head_dim + i] * key;
                                     }
                                     scores[past] = dot / std::sqrt(static_cast<float>(head_dim));
                                 }
@@ -470,14 +483,14 @@ namespace llm_rpc
                                         const float value = past < base
                                                                 ? cache.value(layer, past, kv_head, i)
                                                                 : v[(past - base) * kv_dim + kv_head * head_dim + i];
-                                        attention[token * dim + head * head_dim + i] +=
+                                        attention[token * query_dim + head * head_dim + i] +=
                                             scores[past] * value;
                                     }
                             }
                         }
 
                         residual(x, matmul_block(weights.projection, attention, count,
-                                                 dim, config_.dim, cancel));
+                                                 query_dim, config_.dim, cancel));
                         normalized = norm_block(x, weights.ffn_norm, epsilon);
                         auto gate = matmul_block(weights.gate, normalized, count, dim,
                                                  config_.hidden_dim, cancel);

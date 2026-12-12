@@ -11,11 +11,11 @@
 
 Windows + WSL 用法（模型和二进制都在 WSL 里）：
   python scripts/ref_check.py \
-      --model '\\\\wsl.localhost\\Ubuntu2204\\home\\solar\\ModelWeights\\Qwen2.5-0.5B-Instruct' \
+      --model '\\\\wsl.localhost\\Ubuntu2204\\home\\solar\\ModelWeights\\Qwen3-0.6B' \
       --distro Ubuntu2204 --root /home/solar/cpp_code/llm-rpc
 
 纯 Linux 用法：
-  python3 scripts/ref_check.py --model ~/ModelWeights/Qwen2.5-0.5B-Instruct --root .
+  python3 scripts/ref_check.py --model ~/ModelWeights/Qwen3-0.6B --root .
 """
 import argparse
 import json
@@ -23,14 +23,15 @@ import os
 import shlex
 import subprocess
 import sys
+import uuid
 
 SYSTEM = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
 EOS_IDS = (151645, 151643)  # <|im_end|>, <|endoftext|>
 
-# 权重目录里只有 model.safetensors / tokenizer*，没有 config.json，
-# 因此按 Qwen2.5-0.5B 官方配置构造；换模型时用 --config 覆盖。
-DEFAULT_CONFIG = dict(
-    vocab_size=151936, hidden_size=896, intermediate_size=4864,
+# Prefer the checkpoint's official config.json. Legacy Qwen2.5 directories
+# without it remain supported using their original fixed profile.
+LEGACY_CONFIG = dict(
+    model_type="qwen2", vocab_size=151936, hidden_size=896, intermediate_size=4864,
     num_hidden_layers=24, num_attention_heads=14, num_key_value_heads=2,
     rms_norm_eps=1e-6, rope_theta=1000000.0, tie_word_embeddings=True,
     hidden_act="silu", max_position_embeddings=32768,
@@ -105,27 +106,33 @@ def main():
         linux_model = linux_model.rstrip("/")
 
     import torch
-    from transformers import AutoTokenizer, Qwen2Config, Qwen2ForCausalLM
+    from transformers import AutoConfig, AutoTokenizer, AutoModelForCausalLM
 
     # ---- 官方配置与分词 ----
-    if args.config:
-        with open(args.config, encoding="utf-8") as handle:
+    config_path = args.config or os.path.join(windows_model, "config.json")
+    if args.config or os.path.exists(config_path):
+        with open(config_path, encoding="utf-8") as handle:
             cfg_dict = json.load(handle)
     else:
-        cfg_dict = dict(DEFAULT_CONFIG)
-    cfg = Qwen2Config(**cfg_dict)
+        cfg_dict = dict(LEGACY_CONFIG)
+    model_type = cfg_dict.get("model_type", "qwen2")
+    cfg = AutoConfig.for_model(model_type, **{k: v for k, v in cfg_dict.items()
+                                             if k != "model_type"})
+    cfg._attn_implementation = "eager"
 
     tokenizer = AutoTokenizer.from_pretrained(windows_model)
-    messages = [{"role": "system", "content": SYSTEM},
-                {"role": "user", "content": args.question}]
+    messages = [{"role": "user", "content": args.question}]
+    if model_type == "qwen2":
+        messages.insert(0, {"role": "system", "content": SYSTEM})
     ids_ref = tokenizer.apply_chat_template(messages, tokenize=True,
-                                            add_generation_prompt=True)
+                                            add_generation_prompt=True,
+                                            enable_thinking=False)
 
-    runner = CppRunner(args.root, distro, "/tmp/ref_check_prompt.txt")
+    runner = CppRunner(args.root, distro, "/tmp/ref_check_prompt_" + uuid.uuid4().hex + ".txt")
     ids_cpp = runner.prompt_ids(linux_model, args.question)
 
     # ---- 官方前向 ----
-    model = Qwen2ForCausalLM.from_pretrained(windows_model, config=cfg,
+    model = AutoModelForCausalLM.from_pretrained(windows_model, config=cfg,
                                              torch_dtype=torch.float32)
     model.eval()
 
@@ -163,8 +170,8 @@ def main():
         prefix += 1
 
     report = {
-        "config": {k: cfg_dict[k] for k in ("hidden_size", "num_hidden_layers",
-                                            "num_attention_heads", "num_key_value_heads",
+        "config": {k: getattr(cfg, k, None) for k in ("hidden_size", "num_hidden_layers",
+                                            "num_attention_heads", "num_key_value_heads", "head_dim",
                                             "vocab_size", "rope_theta", "rms_norm_eps")},
         "tokenizer": {
             "official_len": len(ids_ref), "cpp_len": len(ids_cpp),
@@ -197,7 +204,8 @@ def main():
              prefix, len(greedy_ref), eos_hit))
 
     ok = (report["tokenizer"]["match"] and report["logits"]["top1_match"]
-          and prefix == len(greedy_ref))
+          and diff.max() <= 1e-3 and greedy_cpp == greedy_ref
+          and (cpp["finish_reason"] == "eos") == eos_hit)
     print("\n结果:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 

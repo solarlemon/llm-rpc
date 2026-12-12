@@ -17,6 +17,7 @@ namespace llm_rpc
         struct Config
         {
             int dim, hidden_dim, layers, heads, kv_heads, vocab, capacity;
+            int head_dim = 0; // 0: legacy dim/heads; Qwen3 uses an independent head width.
             //  dim       : 嵌入/隐藏维度
             //  hidden_dim: FFN 中间维度
             //  layers    : Transformer 层数
@@ -30,6 +31,7 @@ namespace llm_rpc
         struct Layer
         {
             std::vector<float> q_bias, k_bias, v_bias;
+            std::vector<float> q_norm, k_norm; // Qwen3: RMSNorm per head, before RoPE.
             std::vector<float> attention_norm, q, k, v, projection; // attention 子层
             std::vector<float> ffn_norm, gate, down, up;            // SwiGLU FFN 子层
         };
@@ -53,7 +55,7 @@ namespace llm_rpc
                 return qwen_ ? id == 151645 || id == 151643 : id == 2;
             }
 
-            // 由 Config 推导 KVShape{layers, capacity, kv_heads, dim/heads}
+            // 由 Config 的独立 head_dim（legacy 回退 dim/heads）推导缓存形状。
             KVShape cache_shape() const noexcept;
 
             // 预填充：每块对多个 token 执行权重矩阵乘法和因果注意力，
@@ -77,6 +79,10 @@ namespace llm_rpc
 
             // 校验传入 cache 的形状与 cache_shape() 一致，防止写越界。
             void validate_cache(const KVCache &cache) const;
+            int head_width() const noexcept
+            {
+                return config_.head_dim ? config_.head_dim : config_.dim / config_.heads;
+            }
 
             // ---- 只读权重 ----
             void load_qwen(const std::string &checkpoint);
