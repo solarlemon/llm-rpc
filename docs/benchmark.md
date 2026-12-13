@@ -1,5 +1,38 @@
 # 推理基准：单进程与 Prefill/Decode 分离
 
+## 当前分段耗时测试（Qwen3）
+
+`./scripts/bench.sh` 默认读取 `/mnt/windowsD/szq/HuggingFaceWeights/Qwen3-0.6B/model.safetensors`，也可传入模型目录或文件路径。
+
+```bash
+source scripts/env.sh
+./scripts/zookeeper.sh start
+PROMPT_TOKENS=16 GEN_TOKENS=8 REPS=3 ./scripts/bench.sh
+MODE=single PROMPT_TOKENS=16 GEN_TOKENS=8 REPS=3 ./scripts/bench.sh
+```
+
+- 仅统计 Prefill、KV 编码、传输+序列化、KV 导入、整段生成和总耗时，各项按请求取中位数；保留快照大小与实际输出长度。
+- 检查所测模式与重复请求的 greedy 输出一致，P/D Decode 的 prompt 前向量为 0。保留提前 EOS 的实际停止语义。
+- 热态默认排除第一个预热请求。新客户端模式每次新建客户端进程，worker 持续驻留。
+- 单进程总耗时不包含权重加载；P/D 总耗时包含两段 RPC；两者均不计进程启动与分词。不同列的中位数不保证严格相加。
+- 原始数据保存到 `$WORK/runs.jsonl`，汇总为 `$WORK/summary.json` 和 `$OUT`，仅清理本次启动的 worker。
+
+| 参数 | 默认值 | 作用 |
+| --- | --- | --- |
+| `MODE` | `all` | `single` 仅单进程；`rpc` 仅 P/D；`all` 两者 |
+| `PROMPT_TOKENS` / `PROMPT_IDS` | `64` / 空 | 合成 token 数或显式 CSV，显式 IDs 优先 |
+| `GEN_TOKENS` | `64` | 多 token 用例的生成上限，保留 EOS 停止语义 |
+| `REPS` / `WARMUP` | `3` / `1` | 采样次数 / 每个热态客户端的预热次数 |
+| `TIMEOUT_MS` | `300000` | RPC 全请求期限，上限 `600000` |
+| `START_WORKERS` | `1` | `0` 复用已运行的 worker；`1` 在 8101/8102 启动并清理自己的进程 |
+| `READY_TIMEOUT` | `180` | worker 就绪等待秒数 |
+| `CONFIG` | `bin/test.conf` | ZooKeeper 与服务地址配置；worker 配置在 WORK 中派生 |
+| `WORK` / `OUT` | `/tmp/llm_bench` / `$WORK/result.md` | 数据、日志与报告路径（同目录结果覆盖） |
+
+## 以下为历史 Qwen2.5 基准
+
+后续数字与旧版统计方法保留作历史记录，不代表 Qwen3 的测量结果。
+
 状态：三模式基准已完成（2026-11-16）。脚本：[`scripts/bench.sh`](../scripts/bench.sh)。分段计时的实现见 [`src/inference/inference_worker.cpp`](../src/inference/inference_worker.cpp)、[`src/inference/inference_coordinator.cpp`](../src/inference/inference_coordinator.cpp)、[`src/rpc_channel.cc`](../src/rpc_channel.cc)。
 
 ## 目标
