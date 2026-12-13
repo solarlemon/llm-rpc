@@ -65,7 +65,7 @@ int main(int argc, char **argv)
         RpcApplication::Init(3, config_args); // 初始化 RPC 框架（从配置文件读取 ZK 地址等）
 
         const auto maximum = parse(argv[argc - 3], 65536);
-        const auto timeout = parse(argv[argc - 2], 60000);
+        const auto timeout = parse(argv[argc - 2], 600000);
         const auto id = parse(argv[argc - 1], std::numeric_limits<std::uint32_t>::max());
         if (!maximum || !timeout)
             throw std::invalid_argument("generation limit and timeout must be positive");
@@ -110,7 +110,9 @@ int main(int argc, char **argv)
         // 把 ZooKeeper 会话建立（约 36 ms）与服务发现的开销从单次请求里摊掉，
         // 基准脚本的"热态"就是用这个模式测量的。
         const char *repeat_env = std::getenv("LLM_RPC_REPEAT");
-        const int repeats = repeat_env ? std::max(1, std::atoi(repeat_env)) : 1;
+        const int repeats = repeat_env ? parse(repeat_env, 10000) : 1;
+        if (!repeats)
+            throw std::invalid_argument("LLM_RPC_REPEAT must be positive");
 
         for (int iteration = 0; iteration < repeats; ++iteration)
         {

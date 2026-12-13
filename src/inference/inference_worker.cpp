@@ -40,8 +40,8 @@ namespace
                 if (!lock)
                     throw std::runtime_error("inference worker busy");
 
-                // 2. 校验超时时间（不能为 0，也不能超过 60 秒）
-                if (!timeout || timeout > 60000)
+                // 2. 校验超时时间（不能为 0，也不能超过 10 分钟）
+                if (!timeout || timeout > 600000)
                     throw std::invalid_argument("invalid inference timeout");
 
                 // 3. 取消条件有两个来源：
@@ -194,7 +194,7 @@ namespace
                           reply->set_prompt_forward_tokens(0); // Decode 阶段不需要前向 prompt
                           // 6. 回传分段耗时：快照导入 与 生成
                           reply->set_import_us(to_us(import_end - import_begin));
-                          reply->set_generate_us(to_us(generate_end - import_end));
+                          reply->set_generate_us(to_us(generate_end - generate_begin));
                           reply->set_request_id(request->request_id());
                       });
         }
