@@ -32,6 +32,7 @@ message DecodeReply {
   // 服务端分段耗时（微秒）
   uint32 import_us = 7;
   uint32 generate_us = 8;
+  reserved 9;
 }
 service PrefillService { rpc RunPrefill(PrefillRequest) returns (PrefillReply); }
 service DecodeService { rpc RunDecode(DecodeRequest) returns (DecodeReply); }
