@@ -33,11 +33,35 @@ flowchart LR
 - **RPC 传输**。以 Muduo 和 Protobuf 实现 TCP RPC，支持 ZooKeeper 注册与发现、连接复用、完整收发、帧长度校验和建连及收发截止时间。
 - **文本问答**。C++ 客户端负责 Qwen BPE、单轮聊天模板和反分词。运行无需 Python。当前使用 256 token 的模型上下文，提示词模板和问题也占用上下文。
 
+## 本机环境（无需 sudo）
+
+本机已将 CMake 3.22.1、Protobuf 3.12.4、Muduo 2.0.2、Boost 1.74、glog、ICU 70.1、ZooKeeper 3.4.13 和 Java 17 配置到 `~/.local/share/llm-rpc/env/`。包版本清单位于该目录的 `packages.txt`；未修改系统包或 shell 启动文件。
+
+每次打开终端后，在项目目录加载环境：
+
+```bash
+source scripts/env.sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j4
+
+# 本地 ZooKeeper 只监听 127.0.0.1:2181
+./scripts/zookeeper.sh start
+./scripts/zookeeper.sh status
+
+# 运行短用例，验证单进程与 P/D
+PROMPT_TOKENS=16 GEN_TOKENS=8 REPS=3 ./scripts/bench.sh
+
+# 不再使用时停止本脚本启动的 ZooKeeper
+./scripts/zookeeper.sh stop
+```
+
+ZooKeeper 配置、数据、PID 与日志保存在 `~/.local/share/llm-rpc/run/zookeeper/`。可用 `LLM_RPC_DEPS_ROOT` 覆盖依赖前缀（指向 `env/usr`），用 `LLM_RPC_STATE_DIR` 覆盖运行数据目录。依赖位于 Linux 文件系统，避免在 Windows 分区上处理软件包符号链接；`build/` 与 `bin/` 保留在项目内。新机器仍须安装前述依赖，本节环境路径仅描述当前机器。
+
 ## 快速运行 Qwen 问答
 
 环境为 Linux 或 WSL Ubuntu。构建需 C++14 编译器、CMake、Protobuf 开发库及 `protoc`、Muduo、ZooKeeper 多线程客户端库、glog 和 ICU 开发库（Ubuntu 包名 `libicu-dev`）。运行分离推理还需可连接的 ZooKeeper 服务。
 
-在 `~/ModelWeights/Qwen3-0.6B/` 放置 `model.safetensors`、`config.json`、`tokenizer.json` 和 `tokenizer_config.json`，四个文件应使用同一官方版本。 [Qwen 官方模型文件](https://huggingface.co/Qwen/Qwen3-0.6B/tree/main)
+在 `~/Qwen3-0.6B/` 放置 `model.safetensors`、`config.json`、`tokenizer.json` 和 `tokenizer_config.json`，四个文件应使用同一官方版本。 [Qwen 官方模型文件](https://huggingface.co/Qwen/Qwen3-0.6B/tree/main)
 
 在项目根目录构建并创建 worker 配置：
 
@@ -55,18 +79,18 @@ sed 's/^rpcserverport=.*/rpcserverport=8102/' bin/test.conf > bin/decode.conf
 ```bash
 # 终端 1
 ./bin/llm_rpc_inference_worker prefill \
-  "$HOME/ModelWeights/Qwen3-0.6B/model.safetensors" -i bin/prefill.conf
+  "~/Qwen3-0.6B/model.safetensors" -i bin/prefill.conf
 
 # 终端 2
 ./bin/llm_rpc_inference_worker decode \
-  "$HOME/ModelWeights/Qwen3-0.6B/model.safetensors" -i bin/decode.conf
+  "~/Qwen3-0.6B/model.safetensors" -i bin/decode.conf
 ```
 
 两个 worker 都输出 `RpcProvider start service` 后，在第三个终端发起问答：
 
 ```bash
 ./bin/llm_rpc_inference_client -i bin/test.conf --chat \
-  "$HOME/ModelWeights/Qwen3-0.6B" \
+  "~/Qwen3-0.6B" \
   '1加1等于几？只回答数字。' 4 60000 42
 ```
 
@@ -80,12 +104,24 @@ Qwen3-0.6B 的隐藏维度为 1024、28 层、16 个 Q 头、8 个 KV 头、独�
 
 ```bash
 # Python 仅用于开发校验；Qwen3 需要 transformers>=4.51.0，以及 torch、numpy
-python3 scripts/ref_check.py --model "$HOME/ModelWeights/Qwen3-0.6B" --root .
-./bin/llm_rpc_prefill_check "$HOME/ModelWeights/Qwen3-0.6B/model.safetensors" 9
-scripts/bench.sh "$HOME/ModelWeights/Qwen3-0.6B/model.safetensors"
+python3 scripts/ref_check.py --model "~/Qwen3-0.6B" --root .
+./bin/llm_rpc_prefill_check "~/Qwen3-0.6B/model.safetensors" 9
+scripts/bench.sh "~/Qwen3-0.6B/model.safetensors"
 ```
 
 上表及 `docs/` 中的实测数字来自 Qwen2.5，不代表 Qwen3 的正确性或性能；Qwen3 的完整权重与 RPC 基准需在具备模型和运行依赖的环境重新执行。
+
+## 分段耗时与输出一致性验证
+
+```bash
+source scripts/env.sh
+./scripts/zookeeper.sh start
+PROMPT_TOKENS=16 GEN_TOKENS=8 REPS=3 ./scripts/bench.sh
+# 仅测单进程
+MODE=single PROMPT_TOKENS=16 GEN_TOKENS=8 REPS=3 ./scripts/bench.sh
+```
+
+脚本保留 Prefill、KV 编码、传输、导入与整段生成耗时，验证所测模式的输出一致、Decode 无 prompt 重算。结果位于 `/tmp/llm_bench/result.md`、`runs.jsonl` 和 `summary.json`，可通过 `WORK` 指定目录；热态预热样本不计入统计。完整参数见 [基准说明](docs/benchmark.md)。
 
 ## 项目结构
 
@@ -105,10 +141,10 @@ scripts/bench.sh "$HOME/ModelWeights/Qwen3-0.6B/model.safetensors"
 | M1 请求内 KV 与文件交接 | 已完成 | Prefill 导出快照，独立 Decode 进程恢复并续写，输出与单进程一致 |
 | M2 RPC 分离 | 已完成 | 协调器经 ZooKeeper 路由并中转快照，已验证短读短写、超时恢复及 Decode 零 prompt 前向 |
 | Qwen BF16 与文本问答 | 已完成 | 直接读取官方未量化权重，验证单进程、文件交接和 RPC 输出一致，实测中文单轮问答 |
-| 三模式基准与分段耗时 | 已完成 | 单进程 / P-D 冷 / P-D 热三种模式，输出 TTFT、decode tokens/s、快照字节与 prefill、编码、传输、导入各段耗时；三种模式输出逐 token 一致，详见 [推理基准](docs/benchmark.md) |
+| 三模式基准与分段耗时 | 已完成 | 单进程 / P-D 冷 / P-D 热三种模式，输出快照字节与 prefill、编码、传输、导入各段耗时；三种模式输出逐 token 一致，详见 [推理基准](docs/benchmark.md) |
 | M3 跨请求复用 | 待实现 | Prefill 侧按模型指纹、快照配置和完整 prompt token 序列查找不可变快照，命中时跳过 Prefill。按字节预算做 LRU 淘汰，传输期间保持快照引用有效 |
 | Qwen 独立参考校验 | 已完成 | 与官方 transformers 对照：分词与 chat 模板 35/35 一致、logits 最大绝对误差 5.8e-5、greedy 16/16 逐 token 一致，见 [参考校验](docs/reference-check.md) |
 | Qwen Q4_K_M GGUF | 待实现 | 读取 GGUF 元数据与量化张量，验证量化模型的输出，记录耗时及内存占用 |
 | 运行时扩展 | 待实现 | CUDA、连续批处理和流式输出 |
 
-基准显示 P/D 交接开销约占端到端 0.17%，剩余成本受链路带宽与 CPU 前向支配；M3 将在其基础上增加跨请求 KV 复用，验收覆盖重复 prompt 命中、不同 token 序列未命中及超预算淘汰，复用后 TTFT 预计由 14.3 s 降至约 60 ms。基准方法与数据见 [推理基准](docs/benchmark.md)，客户端断连后的槽位释放见 [请求取消传播](docs/cancel-propagation.md)。
+基准显示 P/D 交接开销约占端到端 0.17%，剩余成本受链路带宽与 CPU 前向支配；M3 将在其基础上增加跨请求 KV 复用，验收覆盖重复 prompt 命中、不同 token 序列未命中及超预算淘汰，复用收益需通过新的基准验证。基准方法与数据见 [推理基准](docs/benchmark.md)，客户端断连后的槽位释放见 [请求取消传播](docs/cancel-propagation.md)。
