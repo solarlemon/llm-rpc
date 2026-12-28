@@ -36,6 +36,19 @@ namespace llm_rpc
             std::vector<float> ffn_norm, gate, down, up;            // SwiGLU FFN 子层
         };
 
+        enum class PrefillMatmul { baseline, packed };
+
+        // Optional per-request profiling. All operator times include temporary
+        // allocation and output scatter. Packing is a subset of matmul_ms.
+        struct PrefillMatmulTiming
+        {
+            double matmul_ms = 0;
+            double packing_ms = 0;
+            double query_ms = 0;
+            double gate_ms = 0;
+            std::size_t calls = 0;
+        };
+
         // 权重只读共享。调用方为每个请求建立独立 KVCache，
         // 所有工作区均为调用内局部变量 —— 因此本类可多线程共享。
         class Model
@@ -61,7 +74,9 @@ namespace llm_rpc
             // 预填充：每块对多个 token 执行权重矩阵乘法和因果注意力，
             // 整块完成后提交 KV，返回最后位置的 logits。
             Logits prefill(const std::vector<TokenId> &ids, KVCache &cache,
-                           std::size_t chunk_size = 8, const Cancel &cancel = {}) const;
+                           std::size_t chunk_size = 8, const Cancel &cancel = {},
+                           PrefillMatmul matmul = PrefillMatmul::packed,
+                           PrefillMatmulTiming *timing = nullptr) const;
 
             // 解码：对单个新 token 前向，写入 cache，返回该 token 位置的 logits，供下一步贪心采样。
             Logits decode(TokenId token, KVCache &cache, const Cancel &cancel = {}) const;
