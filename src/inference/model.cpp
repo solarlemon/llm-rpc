@@ -2,6 +2,7 @@
 #include "model.hpp"
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -40,7 +41,7 @@ namespace llm_rpc
 
             // 输入按 [token][input_dim] 排列，权重按 [output_dim][input_dim] 排列。
             // 同一权重元素连续用于块内所有 token，避免每个 token 重新遍历整份权重。
-            std::vector<float> matmul_block(const std::vector<float> &w,
+            std::vector<float> matmul_block_baseline(const std::vector<float> &w,
                                             const std::vector<float> &x,
                                             std::size_t batch, std::size_t input_dim,
                                             int output_dim, const Cancel &cancel)
@@ -59,6 +60,51 @@ namespace llm_rpc
                             out[token * output_dim + row] +=
                                 weight * x[token * input_dim + col];
                     }
+                }
+                return out;
+            }
+
+            using Clock = std::chrono::steady_clock;
+
+            double elapsed_ms(Clock::time_point begin)
+            {
+                return std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+            }
+
+            std::vector<float> matmul_block_packed(const std::vector<float> &w,
+                                                   const std::vector<float> &x,
+                                                   std::size_t batch, std::size_t input_dim,
+                                                   int output_dim, const Cancel &cancel,
+                                                   PrefillMatmulTiming *timing)
+            {
+                check_cancel(cancel);
+                const auto pack_begin = timing ? Clock::now() : Clock::time_point{};
+                // Transpose [token][input_dim] to [input_dim][token].
+                std::vector<float> packed(x.size());
+                for (std::size_t col = 0; col < input_dim; ++col)
+                    for (std::size_t token = 0; token < batch; ++token)
+                        packed[col * batch + token] = x[token * input_dim + col];
+                if (timing)
+                    timing->packing_ms += elapsed_ms(pack_begin);
+
+                std::vector<float> out(batch * static_cast<std::size_t>(output_dim));
+                std::vector<float> sums(batch);
+                for (int row = 0; row < output_dim; ++row)
+                {
+                    if ((row & 63) == 0)
+                        check_cancel(cancel);
+                    std::fill(sums.begin(), sums.end(), 0.0f);
+                    const auto *weights = w.data() + static_cast<std::size_t>(row) * input_dim;
+                    for (std::size_t col = 0; col < input_dim; ++col)
+                    {
+                        const auto *inputs = packed.data() + col * batch;
+                        const float weight = weights[col];
+                        for (std::size_t token = 0; token < batch; ++token)
+                            sums[token] += weight * inputs[token];
+                    }
+                    // Keep the downstream token-major interface. Scatter once per row.
+                    for (std::size_t token = 0; token < batch; ++token)
+                        out[token * output_dim + row] = sums[token];
                 }
                 return out;
             }
@@ -367,7 +413,8 @@ namespace llm_rpc
 
         // ---------- 块级预填充：权重对多个 token 复用，注意力保持因果掩码 ----------
         Logits Model::prefill(const std::vector<TokenId> &ids, KVCache &cache,
-                              std::size_t chunk_size, const Cancel &cancel) const
+                              std::size_t chunk_size, const Cancel &cancel,
+                              PrefillMatmul matmul, PrefillMatmulTiming *timing) const
         {
             validate_cache(cache);
             if (ids.empty() || chunk_size == 0 || cache.valid_len() != 0)
@@ -385,6 +432,8 @@ namespace llm_rpc
             const auto kv_dim = static_cast<std::size_t>(head_dim * config_.kv_heads);
             const auto sharing = config_.heads / config_.kv_heads;
             const float epsilon = qwen_ ? 1e-6f : 1e-5f;
+            if (timing)
+                *timing = {};
             Logits logits;
             try
             {
@@ -392,6 +441,28 @@ namespace llm_rpc
                 {
                     const auto count = std::min(chunk_size, ids.size() - offset);
                     const auto base = cache.valid_len();
+                    const auto project = [&](const std::vector<float> &weights,
+                                             const std::vector<float> &input,
+                                             std::size_t input_dim, int output_dim,
+                                             double PrefillMatmulTiming::*stage = nullptr)
+                    {
+                        const auto begin = timing ? Clock::now() : Clock::time_point{};
+                        // A single token already has contiguous input and output in the baseline.
+                        auto result = matmul == PrefillMatmul::packed && count > 1
+                                          ? matmul_block_packed(weights, input, count, input_dim,
+                                                                output_dim, cancel, timing)
+                                          : matmul_block_baseline(weights, input, count, input_dim,
+                                                                  output_dim, cancel);
+                        if (timing)
+                        {
+                            const double ms = elapsed_ms(begin);
+                            timing->matmul_ms += ms;
+                            ++timing->calls;
+                            if (stage)
+                                timing->*stage += ms;
+                        }
+                        return result;
+                    };
                     std::vector<float> x(count * dim);
                     for (std::size_t token = 0; token < count; ++token)
                         std::copy_n(embedding_.begin() + ids[offset + token] * dim, dim,
@@ -405,12 +476,10 @@ namespace llm_rpc
                         check_cancel(cancel);
                         const auto &weights = layers_[layer];
                         auto normalized = norm_block(x, weights.attention_norm, epsilon);
-                        auto q = matmul_block(weights.q, normalized, count, dim,
-                                              static_cast<int>(query_dim), cancel);
-                        auto k = matmul_block(weights.k, normalized, count, dim,
-                                              static_cast<int>(kv_dim), cancel);
-                        auto v = matmul_block(weights.v, normalized, count, dim,
-                                              static_cast<int>(kv_dim), cancel);
+                        auto q = project(weights.q, normalized, dim, static_cast<int>(query_dim),
+                                         &PrefillMatmulTiming::query_ms);
+                        auto k = project(weights.k, normalized, dim, static_cast<int>(kv_dim));
+                        auto v = project(weights.v, normalized, dim, static_cast<int>(kv_dim));
 
                         // Each contiguous head (also across tokens) gets its own RMSNorm.
                         if (!weights.q_norm.empty())
@@ -489,18 +558,14 @@ namespace llm_rpc
                             }
                         }
 
-                        residual(x, matmul_block(weights.projection, attention, count,
-                                                 query_dim, config_.dim, cancel));
+                        residual(x, project(weights.projection, attention, query_dim, config_.dim));
                         normalized = norm_block(x, weights.ffn_norm, epsilon);
-                        auto gate = matmul_block(weights.gate, normalized, count, dim,
-                                                 config_.hidden_dim, cancel);
-                        const auto up = matmul_block(weights.up, normalized, count, dim,
-                                                     config_.hidden_dim, cancel);
+                        auto gate = project(weights.gate, normalized, dim, config_.hidden_dim,
+                                            &PrefillMatmulTiming::gate_ms);
+                        const auto up = project(weights.up, normalized, dim, config_.hidden_dim);
                         for (std::size_t i = 0; i < gate.size(); ++i)
                             gate[i] = (gate[i] / (1.0f + std::exp(-gate[i]))) * up[i];
-                        residual(x, matmul_block(weights.down, gate, count,
-                                                 static_cast<std::size_t>(config_.hidden_dim),
-                                                 config_.dim, cancel));
+                        residual(x, project(weights.down, gate, config_.hidden_dim, config_.dim));
                         block_keys.push_back(std::move(k));
                         block_values.push_back(std::move(v));
                     }
