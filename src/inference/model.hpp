@@ -38,8 +38,8 @@ namespace llm_rpc
 
         enum class PrefillMatmul { baseline, packed };
 
-        // Optional per-request profiling. All operator times include temporary
-        // allocation and output scatter. Packing is a subset of matmul_ms.
+        // 可选的单次 Prefill 统计。matmul_ms 累计各层块内投影，包含打包、临时分配和写回。
+        // packing_ms 是其中的打包耗时，最终词表投影只计入完整 Prefill。
         struct PrefillMatmulTiming
         {
             double matmul_ms = 0;

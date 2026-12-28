@@ -46,8 +46,7 @@ namespace llm_rpc
                                             std::size_t batch, std::size_t input_dim,
                                             int output_dim, const Cancel &cancel)
             {
-                // 底层实际上是计算 [count * dim] × [dim * rows]
-                // 权重 w 只从内存读一次，全喂给这 4 个词，四个词表示 count = 4
+                // 固定权重元素后遍历块内 token，输入和输出分别以 input_dim 和 output_dim 为步长。
                 std::vector<float> out(batch * static_cast<std::size_t>(output_dim), 0.0f);
                 for (int row = 0; row < output_dim; ++row)
                 {
@@ -79,7 +78,7 @@ namespace llm_rpc
             {
                 check_cancel(cancel);
                 const auto pack_begin = timing ? Clock::now() : Clock::time_point{};
-                // Transpose [token][input_dim] to [input_dim][token].
+                // 将 [token][input_dim] 打包为 [input_dim][token]，使同一输入维上的 token 可以连续读取。
                 std::vector<float> packed(x.size());
                 for (std::size_t col = 0; col < input_dim; ++col)
                     for (std::size_t token = 0; token < batch; ++token)
@@ -88,6 +87,7 @@ namespace llm_rpc
                     timing->packing_ms += elapsed_ms(pack_begin);
 
                 std::vector<float> out(batch * static_cast<std::size_t>(output_dim));
+                // 每个输出行在连续的暂存区累加，单个 token 的累加仍按输入维度递增。
                 std::vector<float> sums(batch);
                 for (int row = 0; row < output_dim; ++row)
                 {
@@ -102,7 +102,7 @@ namespace llm_rpc
                         for (std::size_t token = 0; token < batch; ++token)
                             sums[token] += weight * inputs[token];
                     }
-                    // Keep the downstream token-major interface. Scatter once per row.
+                    // 累加完成后，每个输出行只跨步写回一次，供下游按 [token][output_dim] 读取。
                     for (std::size_t token = 0; token < batch; ++token)
                         out[token * output_dim + row] = sums[token];
                 }
@@ -447,7 +447,7 @@ namespace llm_rpc
                                              double PrefillMatmulTiming::*stage = nullptr)
                     {
                         const auto begin = timing ? Clock::now() : Clock::time_point{};
-                        // A single token already has contiguous input and output in the baseline.
+                        // 单 token 块没有跨 token 的访存，直接走基线以省去打包。
                         auto result = matmul == PrefillMatmul::packed && count > 1
                                           ? matmul_block_packed(weights, input, count, input_dim,
                                                                 output_dim, cancel, timing)
@@ -456,6 +456,7 @@ namespace llm_rpc
                         if (timing)
                         {
                             const double ms = elapsed_ms(begin);
+                            // 外层计时覆盖整个投影，已计入打包、临时缓冲区分配和输出写回。
                             timing->matmul_ms += ms;
                             ++timing->calls;
                             if (stage)
