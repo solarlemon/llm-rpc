@@ -72,7 +72,8 @@ namespace llm_rpc
             KVShape cache_shape() const noexcept;
 
             // 预填充：每块对多个 token 执行权重矩阵乘法和因果注意力，
-            // 整块完成后提交 KV，返回最后位置的 logits。
+            // ids 只包含待计算的新 token，可接在已提交的前缀之后。
+            // 整块完成后提交 KV，返回最后位置的 logits；执行中失败则清空本次请求的缓存。
             Logits prefill(const std::vector<TokenId> &ids, KVCache &cache,
                            std::size_t chunk_size = 8, const Cancel &cancel = {},
                            PrefillMatmul matmul = PrefillMatmul::packed,

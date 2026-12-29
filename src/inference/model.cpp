@@ -417,10 +417,10 @@ namespace llm_rpc
                               PrefillMatmul matmul, PrefillMatmulTiming *timing) const
         {
             validate_cache(cache);
-            if (ids.empty() || chunk_size == 0 || cache.valid_len() != 0)
+            if (ids.empty() || chunk_size == 0)
                 throw std::invalid_argument(
-                    "prefill requires nonempty input, positive chunk and empty cache");
-            if (ids.size() > cache.shape().capacity)
+                    "prefill requires nonempty input and positive chunk");
+            if (ids.size() > cache.shape().capacity - cache.valid_len())
                 throw std::out_of_range("mini prompt too long");
             for (auto id : ids)
                 if (id < 0 || id >= config_.vocab)
@@ -440,6 +440,7 @@ namespace llm_rpc
                 for (std::size_t offset = 0; offset < ids.size();)
                 {
                     const auto count = std::min(chunk_size, ids.size() - offset);
+                    // 已提交的前缀占用前 base 个位置，新块的 RoPE 和注意力都从这里续接。
                     const auto base = cache.valid_len();
                     const auto project = [&](const std::vector<float> &weights,
                                              const std::vector<float> &input,
