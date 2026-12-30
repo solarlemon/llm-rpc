@@ -69,15 +69,15 @@ namespace llm_rpc
 
             // 防御性校验
             validate_token(static_cast<std::uint64_t>(first_token), model);
-            if (actual.layers != shape.layers || actual.capacity != shape.capacity ||
+            if (actual.layers != shape.layers || actual.capacity > shape.capacity ||
                 actual.kv_heads != shape.kv_heads || actual.head_dim != shape.head_dim ||
                 positions == 0 || std::any_of(cache.written_.begin(), cache.written_.end(), [](unsigned char written)
                                               { return written != 0; }))
                 throw std::runtime_error("snapshot requires a committed cache matching the model");
-            if (cache.allocated_bytes() > max_cache_bytes)
+            if (payload_size(shape, shape.capacity) > max_cache_bytes)
                 throw std::runtime_error("snapshot cache exceeds byte budget");
 
-            // 写入固定 64 字节的 Header
+            // 紧凑的只读缓存也可直接编码。头部记录模型上下文容量，读取仍按模型容量分配。
             out.write("LLKV", 4); // 魔数：LLaMA KV
             for (const auto field : {version, fp32, layer_major,
                                      static_cast<std::uint32_t>(shape.layers), static_cast<std::uint32_t>(shape.capacity),
