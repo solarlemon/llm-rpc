@@ -1,5 +1,6 @@
 #include "inference_rpc.pb.h"
 #include "snapshot.hpp"
+#include "prompt_cache.hpp"
 #include "generation.hpp"
 #include "rpc_application.h"
 #include "rpc_provider.h"
@@ -7,7 +8,9 @@
 #include "rpc_transport.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <mutex>
 
 namespace
@@ -96,11 +99,38 @@ namespace
         done->Run();
     }
 
+    std::size_t prefill_cache_budget()
+    {
+        // 读取环境变量 LLM_RPC_PREFILL_CACHE_MIB 并将其换算为字节级缓存预算
+
+        // 读取 Prefill Worker 的缓存预算环境变量（单位：MiB）。
+        const char *value = std::getenv("LLM_RPC_PREFILL_CACHE_MIB");
+        // 未设置时返回 0，表示禁用 PromptCache。
+        if (!value)
+            return 0;
+
+        const std::string text(value);
+        // 仅允许非负十进制整数；空串、符号、小数或附加单位均视为非法配置。
+        if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos)
+            throw std::invalid_argument("LLM_RPC_PREFILL_CACHE_MIB must be a nonnegative integer");
+
+        // 解析为无符号 64 位整数（超范围时由 std::stoull 抛出 std::out_of_range）。
+        const auto mib = std::stoull(text);
+
+        // 换算为字节前先做上界除法检查，防止 std::size_t 乘法溢出。
+        if (mib > std::numeric_limits<std::size_t>::max() / (1024 * 1024))
+            throw std::invalid_argument("LLM_RPC_PREFILL_CACHE_MIB too large");
+
+        // MiB -> Bytes（1 MiB = 1024 * 1024 bytes）。
+        return static_cast<std::size_t>(mib) * 1024 * 1024;
+    }
+
     // Prefill 工作节点：计算 KV Cache 并打包
     class PrefillWorker final : public PrefillService
     {
     public:
-        explicit PrefillWorker(const std::string &path) : model_(path) {}
+        explicit PrefillWorker(const std::string &path)
+            : prefix_cache_(prefill_cache_budget()), model_(path) {}
 
         void RunPrefill(google::protobuf::RpcController *controller,
                         const PrefillRequest *request,
@@ -118,36 +148,66 @@ namespace
                           const std::vector<TokenId> prompt(request->prompt().begin(),
                                                             request->prompt().end());
 
-                          // 3. 执行 Prefill 前向传播
-                          // chunk_size 传 8：块级计算，整块所有层完成后提交 KV Cache
-                          const auto prefill_begin = Clock::now();
-                          KVCache cache(model_.cache_shape());
-                          const auto logits = model_.prefill(prompt, cache, 8, cancelled);
+                          // 3. 按缓存开关与请求级 bypass 标志查询最长公共前缀。
+                          const bool use_cache = prefix_cache_.enabled() && !request->bypass_prefill_cache();
+                          PromptCache::Match match;
+                          if (use_cache)
+                          {
+                              const auto begin = Clock::now();
+                              match = prefix_cache_.find(prompt);
+                              reply->set_cache_lookup_us(to_us(Clock::now() - begin));
+                          }
 
-                          // 4. 贪心采样出首 Token：
-                          // logits 是长度为 vocab 的分布，取概率最高者作为首个生成 token
-                          const auto first_token = Model::greedy(logits);
-                          const auto prefill_end = Clock::now();
+                          // 完整命中可直接编码只读缓存，本次请求仍使用自己的 request_id。
+                          // 部分命中先拷贝已提交的前缀，再从该位置计算后缀。
+                          std::unique_ptr<KVCache> working;
+                          const KVCache *ready = match.cache;
+                          TokenId first_token = match.first_token;
+                          if (match.tokens != prompt.size())
+                          {
+                              auto begin = Clock::now();
+                              working = std::make_unique<KVCache>(model_.cache_shape());
+                              if (match.tokens)
+                              {
+                                  // 仅恢复可复用的前缀 KV，避免直接修改缓存中的只读条目。
+                                  working->copy_prefix_from(*match.cache, match.tokens);
+                                  reply->set_cache_restore_us(to_us(Clock::now() - begin));
+                                  begin = Clock::now();
+                              }
+                              // 对未命中后缀（含严格前缀场景下的末位 token）执行前向计算。
+                              const std::vector<TokenId> suffix(prompt.begin() + match.tokens, prompt.end());
+                              const auto logits = model_.prefill(suffix, *working, 8, cancelled);
+                              first_token = Model::greedy(logits);
+                              reply->set_prefill_forward_tokens(suffix.size());
+                              reply->set_prefill_us(to_us(Clock::now() - begin));
+                              ready = working.get();
+                          }
+                          reply->set_reused_prompt_tokens(match.tokens);
 
-                          // 5. 序列化快照（限制最大包长 rpc_max_frame - 4096）
-                          // KV 编码是纯 CPU 工作，客户端断开后没必要白做
+                          // Decode 始终接收完整请求的有效 K/V；共享前缀只减少 Prefill 的计算。
                           if (cancelled())
                               throw std::runtime_error("mini_cancelled");
+                          const auto encode_begin = Clock::now();
                           reply->set_snapshot(KVSnapshot::encode(
-                              model_, cache, first_token, request->request_id(),
+                              model_, *ready, first_token, request->request_id(),
                               rpc_max_frame - 4096, cancelled));
-                          const auto encode_end = Clock::now();
-
-                          // 6. 回传分段耗时：prefill 计算 与 快照编码
-                          reply->set_prefill_us(to_us(prefill_end - prefill_begin));
-                          reply->set_encode_us(to_us(encode_end - prefill_end));
+                          reply->set_encode_us(to_us(Clock::now() - encode_begin));
+                          // 仅在发生过新计算、启用缓存且未被取消时回写完整前缀缓存。
+                          if (working && use_cache && !cancelled())
+                          {
+                              const auto begin = Clock::now();
+                              prefix_cache_.remember(prompt, *working, first_token);
+                              reply->set_cache_store_us(to_us(Clock::now() - begin));
+                          }
                           reply->set_request_id(request->request_id());
                       });
         }
 
     private:
+        // 缓存只属于当前模型进程，查找、淘汰与编码均在 slot_ 持有期间执行。
+        PromptCache prefix_cache_;
         Model model_;
-        std::mutex slot_; // 保证同一时刻只有一个请求能占用模型
+        std::mutex slot_;
     };
 
     // Decode 工作节点：接收快照并连续生成
