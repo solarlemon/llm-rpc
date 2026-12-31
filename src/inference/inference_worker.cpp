@@ -158,7 +158,7 @@ namespace
                               reply->set_cache_lookup_us(to_us(Clock::now() - begin));
                           }
 
-                          // 完整命中可直接编码只读缓存，本次请求仍使用自己的 request_id。
+                          // 完整命中可直接编码只读缓存，跳过前向计算，本次请求仍使用自己的 request_id。
                           // 部分命中先拷贝已提交的前缀，再从该位置计算后缀。
                           std::unique_ptr<KVCache> working;
                           const KVCache *ready = match.cache;
