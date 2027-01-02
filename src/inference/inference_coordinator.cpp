@@ -114,6 +114,9 @@ int main(int argc, char **argv)
         if (!repeats)
             throw std::invalid_argument("LLM_RPC_REPEAT must be positive");
 
+        const char *bypass_env = std::getenv("LLM_RPC_BYPASS_PREFILL_CACHE");
+        const bool bypass_cache = bypass_env && parse(bypass_env, 1) == 1;
+
         for (int iteration = 0; iteration < repeats; ++iteration)
         {
         const auto started_at = Clock::now(); // 分段计时起点
@@ -122,6 +125,7 @@ int main(int argc, char **argv)
         for (const auto token : prompt_ids)
             prefill.add_prompt(token);
         prefill.set_request_id(id);
+        prefill.set_bypass_prefill_cache(bypass_cache);
         const auto tokenized_at = Clock::now();
 
         // 3. 计算全局超时 Deadline，并计算 Prefill 阶段能用的时间
@@ -188,6 +192,11 @@ int main(int argc, char **argv)
                 << ",\"decode_forward_calls\":" << reply.decode_forward_calls()
                 << ",\"tokenize_us\":" << us(tokenized_at - started_at)
                 << ",\"prefill_rpc_us\":" << us(prefill_done - tokenized_at)
+                << ",\"reused_prompt_tokens\":" << snapshot.reused_prompt_tokens()
+                << ",\"prefill_forward_tokens\":" << snapshot.prefill_forward_tokens()
+                << ",\"cache_lookup_us\":" << snapshot.cache_lookup_us()
+                << ",\"cache_restore_us\":" << snapshot.cache_restore_us()
+                << ",\"cache_store_us\":" << snapshot.cache_store_us()
                 << ",\"prefill_us\":" << snapshot.prefill_us()
                 << ",\"encode_us\":" << snapshot.encode_us()
                 << ",\"decode_rpc_us\":" << us(decode_done - prefill_done)
