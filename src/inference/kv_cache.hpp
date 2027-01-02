@@ -34,6 +34,9 @@ namespace llm_rpc
             std::size_t allocated_bytes() const noexcept { return allocated_bytes_; } // 预分配总量
             std::size_t valid_bytes() const noexcept;                                 // 有效部分字节数
 
+            // 将只读缓存的前 count 个已提交位置拷贝到当前空缓存，允许两者的容量不同。
+            void copy_prefix_from(const KVCache &source, std::size_t count);
+
             // ---------- 写入阶段 ----------
             // 每层一次，写入「当前 token」在该层的全部 KV heads。
             // 目标位置固定为 valid_len（当前 token 的位置）；禁止覆盖已提交的历史位置；尺寸/层号错误时不改变任何状态。

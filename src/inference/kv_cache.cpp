@@ -48,6 +48,35 @@ namespace llm_rpc
             return shape_.layers * valid_len_ * layer_width_ * sizeof(float) * 2;
         }
 
+        void KVCache::copy_prefix_from(const KVCache &source, std::size_t count)
+        {
+            // 检查缓存中是否存在尚未完成写入/提交标记（值为 1）的槽位。
+            const auto has_pending = [](const KVCache &cache)
+            {
+                return std::find(cache.written_.begin(), cache.written_.end(), 1) != cache.written_.end();
+            };
+
+            // 校验目标为空、拷贝长度合法、维度一致且双方均无未提交写入，否则拒绝拷贝。
+            if (valid_len_ || !count || count > shape_.capacity || count > source.valid_len_ ||
+                shape_.layers != source.shape_.layers || shape_.kv_heads != source.shape_.kv_heads ||
+                shape_.head_dim != source.shape_.head_dim || has_pending(*this) || has_pending(source))
+                throw std::invalid_argument("invalid KV prefix copy");
+
+            // 两个缓存的层跨度可能不同，只拷贝每层指定的 K/V 有效区间。
+            const auto elements = count * layer_width_;
+            for (std::size_t layer = 0; layer < shape_.layers; ++layer)
+            {
+                const auto start = layer * source.layer_stride_;
+                const auto destination = layer * layer_stride_;
+                // 分别拷贝当前层的 Key 与 Value 连续区间。
+                std::copy_n(source.keys_.data() + start, elements, keys_.data() + destination);
+                std::copy_n(source.values_.data() + start, elements, values_.data() + destination);
+            }
+
+            // 同步更新目标缓存的有效 token 长度，供后续后缀 Prefill 或快照编码使用。
+            valid_len_ = count;
+        }
+
         // ---------- 写入当前 token 在某一层的 KV ----------
         void KVCache::write_layer(std::size_t layer, const std::vector<float> &key,
                                   const std::vector<float> &value)
